@@ -1,0 +1,1459 @@
+---
+title: "Proyecto_Final"
+author: "Manuel_Mares"
+lang: es
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+### Modelo que se utilizara
+
+$$\ln(Y_{i,t}) = \beta_0 + \beta_1 \ln(USDMXN_i) + \beta_2 \ln(SPX_i) + \beta_3 \, Tasa1A_i + u_i$$
+
+# El primer paso que debemos hacer es descargar y verificar los datos
+
+Mateo-
+
+El primer paso que debemos hacer es descargar y verificar los datos
+
+Necesitamos descargar unos packages para la ejecución del código Una vez con esto establecemos los parámetros, el nivel de significancia a 0.05 y las tres acciones OMAB, LABB y S&P500 Vamos a generar un atabla con fechas y los últimos precios de cada acción de 226, comparados con los primeros datos recuperados de 2024.
+
+```{r}
+#| label: paso1
+paquetes <- c("readxl", "car", "lmtest", "ggplot2", "knitr")
+faltan <- paquetes[!paquetes %in% rownames(installed.packages())]
+if (length(faltan) > 0) install.packages(faltan)
+invisible(lapply(paquetes, library, character.only = TRUE))
+
+archivo <- "DATA_clean.xlsx"
+alfa    <- 0.05                      # nivel de significancia (IC al 95%)
+activos <- c("OMAB", "LABB", "NVDA")
+dir.create("output", showWarnings = FALSE)
+
+# Datos en A2:K25 (24 cierres mensuales); los nombres van en la fila 26 del Excel
+raw <- as.data.frame(read_excel(archivo, range = "A2:K25", col_names = FALSE))
+names(raw) <- c("Fecha", "OMAB", "LABB", "Tasa", "TUM26", "EURMXN",
+                "USDMXN", "SOLANA", "SPX", "INMX", "NVDA")
+
+if (inherits(raw$Fecha, c("POSIXct", "Date"))) {
+  raw$Fecha <- as.Date(raw$Fecha)
+} else {
+  raw$Fecha <- as.Date(as.character(raw$Fecha), format = "%d.%m.%Y")
+}
+raw[, -1] <- lapply(raw[, -1], as.numeric)
+
+datos <- raw[order(raw$Fecha), c("Fecha", "OMAB", "LABB", "NVDA",
+                                 "USDMXN", "SPX", "Tasa")]
+rownames(datos) <- NULL
+stopifnot(nrow(datos) == 24, !anyNA(datos))
+
+head(datos, 3)
+tail(datos, 3)
+```
+
+Aqui podemos observar que tenemos 24 filas, del 2024-06-01 al 2026-05-01. Primera fila: OMAB = 155.16; última: OMAB = 256.90, Tasa = de 10.99 a 7.24.
+
+# Paso 2. Ahora debemos transformar y explorar los datos
+
+Mateo: Para leer los coeficientes en porcentaje necesitamos transformar la ecuación del modelo a logarítmos. Después necesitamos conocer el comportamiento de nuestras variables, por lo que debemos calcular la media, la desviación estándar y que tan dispersos están los datos. Una vez hecho esto vemos si lo factores se relacionan con el precio de cada acción. Detectar si existe multicolinealidad entre las variables.
+
+```{r}
+# Aqui estamos convirtiendo las variables en log
+d <- data.frame(
+  Fecha = datos$Fecha,
+  lOMAB = log(datos$OMAB),
+  lLABB = log(datos$LABB),
+  lNVDA = log(datos$NVDA),
+  lUSDMXN = log(datos$USDMXN),
+  lSPX = log(datos$SPX),
+  Tasa = datos$Tasa
+)
+vars <- c("OMAB", "LABB", "NVDA", "USDMXN", "SPX", "Tasa")
+T1 <- data.frame(
+  Variable = vars,
+  Media    = unname(sapply(datos[vars], mean)),
+  DesvEst  = unname(sapply(datos[vars], sd)),
+  Minimo   = unname(sapply(datos[vars], min)),
+  Maximo   = unname(sapply(datos[vars], max))
+)
+kable(T1, digits = 2, caption = "T1. Estadísticos descriptivos")
+
+T2 <- data.frame(Variable = names(d)[-1], round(cor(d[, -1]), 3), row.names = NULL)
+kable(T2, caption = "T2. Correlaciones (variables transformadas)")
+
+z <- as.data.frame(scale(datos[vars]))
+largo <- data.frame(
+  Fecha = rep(datos$Fecha, times = length(vars)),
+  Serie = rep(vars, each = nrow(datos)),
+  Valor = unlist(z, use.names = FALSE)
+)
+F1 <- ggplot(largo, aes(Fecha, Valor, color = Serie)) +
+  geom_line(linewidth = 0.8) +
+  labs(title = "Series estandarizadas", x = NULL, y = "Valor estandarizado") +
+  theme_minimal()
+ggsave("output/F1_series_estandarizadas.png", F1, width = 8, height = 4.5, dpi = 300)
+F1
+```
+
+Una vez hecho esto vemos si lo factores se relacionan con el precio de cada acción. Detectar si existe multicolinealidad entre las variables. Aqui en la gráfica podremos observar varias cosas; primewro, la tasa de México baja continuamente durante todo el preiodo; S&P, OMAB y NVDIA tienden a subir a lo largo del periodo y además USD/MXN y LABB permanecen muy juntras durante todo el periodo. Hay tendencias comunes,po rlo que existe el riesgo de una regresión espuria, además la tasa comoel S&p 500 se mueven en direcciones totalmente opouestas, desde aquí obtenemos un indicio de una posible multicolinealidad.
+
+```{r}
+round(cor(d$lOMAB, d$Tasa), 3)   
+round(cor(d$lNVDA, d$Tasa), 3)   
+```
+
+De acuerdo con los resultados obtenidos podemos encontrar que existe un amulticolinealidad moeradda con S&P 500, aunque esta no supera el umbral de 0.05 desde que tenemos una base de datos de 24 observaciobnes puede implicar significativamente. Po esto, los errores estándar de S&P 500 y de la tasa se inflan, causando que por separado casi no tengan un impacto significativo.
+
+# Parte 3 Estimaremos los 3 modelo por MCO
+
+Mario: Aqui lo que hice fue estimar un modelo por acción con la misma especificacion.
+
+```{r}
+formula_niv <- function(a) as.formula(paste0("l", a, " ~ lUSDMXN + lSPX + Tasa"))
+modelos <- lapply(activos, function(a) lm(formula_niv(a), data = d))
+names(modelos) <- activos
+
+summary(modelos$OMAB)
+summary(modelos$LABB)
+summary(modelos$NVDA)
+
+```
+
+Aqui se estimó un modelo por acción con la misma especificación: $\ln(P_{a}) = \beta_0 + \beta_1 \ln(USDMXN) + \beta_2 \ln(SPX) + \beta_3 Tasa + \varepsilon$. Los coeficientes de `lUSDMXN` y `lSPX` son **elasticidades** y el de `Tasa` es una **semielasticidad**.
+
+| Acción | lUSDMXN | lSPX | Tasa | R² ajustado | F (p-value) |
+|------------|------------|------------|------------|------------|------------|
+| OMAB | -0.166 | -0.577 (.) | -0.152 (\*\*\*) | 0.8885 | 62.09 (2.6e-10) |
+| LABB | 3.007 (\*\*\*) | 0.045 | -0.019 | 0.8296 | 38.33 (1.8e-08) |
+| NVDA | -0.627 (.) | 2.098 (\*\*\*) | 0.012 | 0.9035 | 72.75 (6.2e-11) |
+
+*Significancia: \*\*\* 0.001, \*\* 0.01, \* 0.05, . 0.1.*
+
+### OMAB
+
+La **tasa de interés** es el único factor significativo al 1% (p \< 0.001). con un aumento de un punto porcentual en la tasa se asocia con una caída de aproximadamente 14% en el precio, manteniendo constantes los demás factores. El S&P 500 resulta significativo solo al 10% y con signo negativo, un resultado débil que debe tomarse con cautela. El tipo de cambio no es significativo. El modelo explica cerca del 89% de la variación del precio (R² ajustado = 0.8885).
+
+### LABB
+
+El **tipo de cambio** es el factor dominante: con un aumento de 1% en el USDMXN se asocia con un aumento de aproximadamente 3% en el precio. Esto nos dice que la acción se beneficia de la depreciación del peso, por ejemplo por los ingresos de la moneda extranjera. El S&P 500 y la tasa no son significativos. Es el modelo con menor ajuste (R² ajustado = 0.8296), aunque sigue siendo alto.
+
+### NVDA
+
+El **S&P 500** es el factor determinante: con un aumento de 1% en el índice se asocia con un aumento de aproximadamente 2.1% en el precio, esto quiere decir que, la acción amplifica los movimientos del mercado . El tipo de cambio es significativo solo al 10% y su interpretación económica es poco clara para una acción estadounidense; la tasa no es significativa. Es el mejor ajuste de los tres (R² ajustado = 0.9035).
+
+Como podemos interpretar esto mas o menos:
+
+- `Estimate`: Es el coeficiente. En `lUSDMXN` y `lSPX` es una **elasticidad**; en `Tasa` es una **semielasticidad**.
+- `Std. Error`, `t value` y `Pr(>|t|)`: Es laprueba t de H0: β = 0. Un p menor a 0.05 significa que el factor es significativo al 5%.
+- `Multiple R-squared` y `Adjusted R-squared`: ajuste del modelo.
+- `F-statistic` y su `p-value`: prueba F global (H0: todos los β de los factores son cero).
+
+# Paso 4 Tabla donde analizaremos los coeficientes y ajustes
+
+- Aqui es donde sucede nuestro objetivo general
+
+Mares: Aqui junte en una tabla los coeficiente, erroes estanda , p-valores e intervalos de confianza al 95% de los tres , modelos, mas el R^2^ y la prueba F globlal- Tambien calcule el efecto exacto en el precio por cada punto porcentual de la tasa.
+
+```{r}
+#| label: paso4
+tabla_coef <- function(m, activo) {
+  s  <- summary(m)$coefficients
+  ic <- confint(m, level = 1 - alfa)
+  data.frame(Activo = activo, Variable = rownames(s),
+             Coef = s[, 1], EE = s[, 2], t = s[, 3], p = s[, 4],
+             IC_inf = ic[, 1], IC_sup = ic[, 2], row.names = NULL)
+}
+```
+
+Definimos la funcion que se llevara acabo en la tabla de los coeficientes, columnas, filas, etc.
+
+```{r}
+tabla_ajuste <- function(lista) {
+  do.call(rbind, lapply(names(lista), function(a) {
+    s <- summary(lista[[a]]); f <- s$fstatistic
+    data.frame(Activo = a, R2 = s$r.squared, R2_ajustado = s$adj.r.squared,
+               F_global = unname(f["value"]), gl1 = unname(f["numdf"]),
+               gl2 = unname(f["dendf"]),
+               p_F = unname(pf(f["value"], f["numdf"], f["dendf"], lower.tail = FALSE)),
+               n = nobs(lista[[a]]))
+  }))
+}
+```
+
+Ahora los mismo que con la anterior tabla definimos la funcion que se llevara acabo en la tabla de los coeficientes, columnas, filas, etc.
+
+```{r}
+T3 <- do.call(rbind, lapply(activos, function(a) tabla_coef(modelos[[a]], a)))
+T3$Efecto_pct_1pp <- ifelse(T3$Variable == "Tasa", 100 * (exp(T3$Coef) - 1), NA)
+T3b <- tabla_ajuste(modelos)
+
+kable(T3, digits = 4, caption = "T3. Coeficientes (niveles)")
+kable(T3b, digits = 4, caption = "T3b. Ajuste de los modelos")
+```
+
+## ¿Que variable afecta a las acciones?
+
+Tenemos tres empresas:
+
+- OMAB: Grupo Aeroportuario del Centro Norte.
+
+- LABB: Genomma Lab.
+
+- NVDA: NVIDIA.
+
+Queremos descubrir si el precio de sus acciones cambio dependiendo de tres factores:
+
+| Variable | Explicación |
+|------------------------------------|------------------------------------|
+| IUSDMXN | Es el precio del dólar en pesos mexicanos. |
+| ISPX | Representa cómo se comportan las empresas más importantes de Estados Unidos en la bolsa. |
+| Tasa | Es la tasa de interés, es decir, cuánto cuesta pedir dinero prestado o cuánto podemos ganar al ahorrar. |
+
+Es como preguntarnos: ¿si sube el dólar, las acciones de estas empresas suben o bajan? ¿Qué pasa si la bolsa estadounidense mejora? ¿Y si suben las tasas de interés?
+
+## ¿Qué significa cada columna?
+
+Esta es la parte más importante para entender la primera tabla.
+
+| Columna | Explicación sencilla |
+|------------------------------------|------------------------------------|
+| Activo | Es la empresa que estamos estudiando. |
+| Variable | Es el factor que queremos investigar. |
+| Coef | Nos dice si ese factor hace que el precio suba o baje y cuánto cambia. |
+| EE | Nos dice qué tanta incertidumbre tenemos en nuestra estimación. |
+| t | Es un número que nos ayuda a comprobar si el resultado es suficientemente diferente de cero. |
+| p | Nos ayuda a saber si el resultado es estadísticamente significativo. |
+| IC_inf | Es el límite inferior del intervalo de confianza. |
+| IC_sup | Es el límite superior del intervalo de confianza. |
+| Efecto_pct_1pp | Nos muestra el efecto porcentual estimado cuando la tasa aumenta un punto porcentual. |
+
+El coeficiente es como un termómetro: nos indica si algo está empujando el precio hacia arriba o hacia abajo.
+
+- Si es positivo (+), el precio tiende a subir.
+
+- Si es negativo (-), el precio tiende a bajar.
+
+- Si está cerca de cero, el efecto estimado es pequeño.
+
+## ¿Qué descubrimos en cada empresa?
+
+1.  OMAB (Grupo Aeroportuario del Centro Norte)
+
+Resultado significativo
+
+- El dólar tiene un coeficiente de -0.1657, pero no es significativo.
+
+- El S&P 500 tiene un coeficiente de -0.5765; tampoco alcanza significancia al 5%.
+
+- La tasa tiene un coeficiente de -0.1515 y sí es significativa.
+
+¿Qué significa?
+
+En nuestros resultados, cuando aumenta la tasa de interés, OMAB tiende a disminuir su valor, manteniendo constantes los otros factores.
+
+2.  LABB (Genomma Lab)
+
+Resultado significativo
+
+- El dólar tiene un coeficiente de +3.0071 y es significativo.
+
+- El S&P 500 no presenta un efecto estadísticamente significativo.
+
+- La tasa tampoco presenta un efecto significativo.
+
+¿Qué significa?
+
+Cuando aumenta el valor del dólar, Genomma Lab tiende a aumentar su valor según nuestro modelo, manteniendo constantes los demás factores.
+
+NVDA (NVIDIA)
+
+Resultado significativo
+
+- El dólar tiene un coeficiente negativo, pero no es significativo al 5%.
+
+- El S&P 500 tiene un coeficiente de +2.0980 y es significativo.
+
+- La tasa tampoco presenta un efecto significativo.
+
+¿Qué significa?
+
+Cuando mejora el comportamiento del S&P 500, NVIDIA tiende a aumentar su valor según nuestro modelo.
+
+Es la respuesta central al **objetivo general**: cuánto y en qué sentido responde cada precio a los tres factores. Los p-valores aportan al objetivo particular 1 (qué factores son relevantes) y los intervalos al objetivo particular 3 (qué tan precisas son las estimaciones). El patrón que aparece es que cada acción responde sobre todo a un factor distinto: OMAB a la tasa, LABB al tipo de cambio y NVDA al S&P 500.
+
+## Ajuste de los modelos
+
+La segunda tabla nos dice qué tan bien nuestro modelo logra explicar los movimientos de las acciones.
+
+| Columna | Explicación |
+|------------------------------------|------------------------------------|
+| R2 | Qué porcentaje de los cambios de la acción logra explicar nuestro modelo. |
+| R2_ajustado | Una versión del R² que toma en cuenta cuántas variables utilizamos. |
+| F_global | Nos ayuda a evaluar si el modelo completo sirve para explicar algo. |
+| gl1 y gl2 | Son grados de libertad, números que se utilizan para realizar la prueba estadística. |
+| p_F | Nos dice si el modelo completo es estadísticamente significativo. |
+| n | Es la cantidad de observaciones que utilizamos. |
+
+### ¿Cómo interpretamos el R²?
+
+OMAB= 90.30%
+
+R²:El modelo explica aproximadamente el 90.3% de los movimientos de OMAB.
+
+LABB=85.18%
+
+R²: El modelo explica aproximadamente el 85.18% de los movimientos de LABB.
+
+NVDA=91.61%
+
+R²:El modelo explica aproximadamente el 91.61% de los movimientos de NVIDIA
+
+## Hallazgo
+
+Calculamos cuánto cambiaría el valor de cada acción si la tasa de interés aumentara un punto porcentual. Sin embargo, debemos tener cuidado: aunque encontramos porcentajes negativos y positivos, no todos son estadísticamente significativos. Por ejemplo, OMAB presenta una disminución estimada de aproximadamente 14.06%, y este resultado sí es significativo. En cambio, para Genomma Lab estimamos una disminución de 1.90%, pero no tenemos suficiente evidencia estadística para asegurar que realmente ocurra
+
+# Paso 5. Pruebas de hipotesis.
+
+- Objetivo particular 1
+
+Mario. Ademas de que ya hicimos las pruebas t, vamos a contrastar si un solo factor basta para cada acción y si NVDA se mueve igual que el mercado (H0: β_SPX = 1).
+
+```{r}
+#| label: paso5
+hipotesis <- list(
+  "Basta Tasa (H0: USDMXN = SPX = 0)"  = c("lUSDMXN = 0", "lSPX = 0"),
+  "Basta USDMXN (H0: SPX = Tasa = 0)"  = c("lSPX = 0", "Tasa = 0"),
+  "Basta SPX (H0: USDMXN = Tasa = 0)"  = c("lUSDMXN = 0", "Tasa = 0")
+)
+T4 <- do.call(rbind, lapply(activos, function(a) {
+  do.call(rbind, lapply(names(hipotesis), function(h) {
+    r <- linearHypothesis(modelos[[a]], hipotesis[[h]])
+    data.frame(Activo = a, Hipotesis = h, F = r$F[2], gl1 = r$Df[2],
+               gl2 = r$Res.Df[1], p = r$`Pr(>F)`[2])
+  }))
+}))
+r1 <- linearHypothesis(modelos$NVDA, "lSPX = 1")
+T4 <- rbind(T4, data.frame(Activo = "NVDA", Hipotesis = "H0: beta_SPX = 1",
+                           F = r1$F[2], gl1 = r1$Df[2], gl2 = r1$Res.Df[1],
+                           p = r1$`Pr(>F)`[2]))
+kable(T4, digits = 4, caption = "T4. Pruebas F de restricciones")
+```
+
+Nuestro objetivo con estas pruebas es saber si con un solo factor es suficiente para explicar el precio de cada acción. Para eso se contrasta si los otros dos factores son conjuntamente iguales a cero. Si no se rechaza $H_0$, el factor restante basta por sí solo. Si se rechaza, los factores excluidos sí aportan información y el modelo reducido no es adecuado.
+
+**OMAB.** No se rechaza la hipótesis de que basta la tasa (F = 1.96, p = 0.168), es decir, el tipo de cambio y el S&P 500 no aportan información adicional una vez que se incluye la tasa. En cambio, se rechazan las otras dos hipótesis (p \< 0.001), por lo que ni el tipo de cambio ni el S&P 500 por sí solos explican el precio sin la tasa. Esto coincide con las pruebas t, donde la tasa era el único coeficiente significativo.
+
+**LABB.** Aquí sí se rechaza que baste la tasa (F = 40.91, p \< 0.001) y que baste el S&P 500 (F = 32.98, p \< 0.001). No se rechaza que baste el tipo de cambio (F = 1.12, p = 0.345), lo que indica que el USDMXN es el único factor necesario para esta acción, de acuerdo con su coeficiente de 3.01 en el modelo completo.
+
+**NVDA.** Se rechazan las hipótesis de que basten la tasa (F = 33.47, p \< 0.001) o el tipo de cambio (F = 37.57, p \< 0.001). No se rechaza que baste el S&P 500 (F = 1.71, p = 0.206), por lo que el mercado es el único factor relevante para esta acción.
+
+**Beta de NVDA frente al mercado.** Se contrastó $H_0: \beta_{SPX} = 1$, es decir, si NVDA se mueve en la misma proporción que el S&P 500. La hipótesis se rechaza (F = 10.85, p = 0.0036), así que la beta es estadísticamente distinta de uno. Como la estimación puntual es de 2.10, NVDA no solo sigue al mercado sino que amplifica sus movimientos, lo que la hace una acción más agresiva que el índice.
+
+# Paso 6. Comparar magnitudes.
+
+- Objetivo particular 2
+
+Mario- Como la tasa esta en puntos porcentuales y los otros factores en logaritmos, no podemos compararlo directamente. Y por eso con las variables estandarizadas, el coeficiente indica cuantas desviaciones estandar cambia el precio por cada desviación estandár del factor
+
+```{r}
+#| label: paso6
+dz <- as.data.frame(scale(d[, -1]))
+T8 <- do.call(rbind, lapply(activos, function(a) {
+  m <- lm(formula_niv(a), data = dz)
+  s <- summary(m)$coefficients; ic <- confint(m, level = 1 - alfa)
+  data.frame(Activo = a, Factor = rownames(s)[-1], Beta_est = s[-1, 1],
+             p = s[-1, 4], IC_inf = ic[-1, 1], IC_sup = ic[-1, 2], row.names = NULL)
+}))
+kable(T8, digits = 3, caption = "T8. Betas estandarizados")
+
+F2 <- ggplot(T8, aes(x = Beta_est, y = Factor, color = Activo)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = IC_inf, xmax = IC_sup),
+                  position = position_dodge(width = 0.6)) +
+  labs(title = "Betas estandarizados con IC al 95%", x = "Beta estandarizado", y = NULL) +
+  theme_minimal()
+ggsave("output/F2_betas_estandarizados.png", F2, width = 8, height = 4.5, dpi = 300)
+F2
+```
+
+Como la tasa está en puntos porcentuales y los otros factores en logaritmos, los coeficientes originales no se pueden comparar directamente. Por eso se estandarizaron todas las variables: cada beta indica cuántas desviaciones estándar cambia el precio de la acción cuando el factor se mueve una desviación estándar, manteniendo los demás constantes. Así sí podemos ver cuál factor pesa más en cada acción.
+
+**OMAB.** El factor dominante es la tasa, con un beta de -1.156 (p \< 0.001) y un intervalo de confianza de \[-1.438, -0.875\] que queda lejos del cero. El S&P 500 tiene un efecto mucho menor (-0.294) y solo es significativo al 10% (p = 0.067), y su intervalo incluye al cero. El tipo de cambio es prácticamente nulo (-0.054, p = 0.603). La magnitud de la tasa es casi cuatro veces la del S&P 500, así que el precio de OMAB responde sobre todo a la política monetaria.
+
+**LABB.** El tipo de cambio es el único factor relevante, con un beta de 1.031 (p \< 0.001) e intervalo de \[0.766, 1.296\]. Tanto el S&P 500 (0.024, p = 0.899) como la tasa (-0.153, p = 0.370) tienen intervalos que cruzan el cero, por lo que no podemos distinguirlos de un efecto nulo. Esto coincide con la prueba F del paso anterior, donde el USDMXN bastaba por sí solo para explicar la acción.
+
+**NVDA.** El S&P 500 domina con un beta de 0.887 (p \< 0.001) e intervalo de \[0.593, 1.181\]. El tipo de cambio aparece con un efecto negativo moderado (-0.171) que solo es significativo al 10% (p = 0.090), y la tasa es prácticamente nula (0.074, p = 0.563). De nuevo, el resultado concuerda con la prueba F, donde el mercado era suficiente para explicar el precio.
+
+**Lectura de la gráfica.** En la figura se ve de forma directa lo anterior: un intervalo que no toca la línea punteada del cero indica un factor significativo al 5%. Solo tres intervalos quedan completamente separados del cero: la tasa en OMAB, el tipo de cambio en LABB y el S&P 500 en NVDA. Todos los demás cruzan el cero, de modo que no hay evidencia de que esos factores influyan en el precio.
+
+**Comparación entre acciones.** Una vez puesto todo en la misma escala, vemos que el factor principal de cada acción tiene un peso similar o mayor a una desviación estándar (\|β\| entre 0.89 y 1.16), mientras que el resto de los factores casi nunca supera 0.3. Esto confirma que cada activo está explicado básicamente por un solo factor y que los factores no son intercambiables entre acciones.
+
+# Paso 7. Precisión y escenario.
+
+Mateo Ahora bien, en un caso hipotéti teniendo ya los tres modelos estimados, queremos saber que precio y que margen de error podríamos esperar, es decir, se generará un predicción donde el S%P500 cae un 5% respecto al último dato recuperado, el tipo de cambio queda en 19 y la tasa en México queda de un 8%, con el objetivo de obtyener un apredicción en los precios de cada acción
+
+```{r}
+#| label: paso7
+# Escenario de estrés: S&P 500 -5% vs. el último dato, USD/MXN = 19, Tasa 1A = 8%
+escenario <- list(USDMXN = 19, var_SPX = -0.05, Tasa = 8)
+
+ult <- datos[nrow(datos), ]
+nuevo <- data.frame(
+  lUSDMXN = log(escenario$USDMXN),
+  lSPX    = log(ult$SPX * (1 + escenario$var_SPX)),
+  Tasa    = escenario$Tasa
+)
+
+dentro <- c(
+  USDMXN = escenario$USDMXN >= min(datos$USDMXN) & escenario$USDMXN <= max(datos$USDMXN),
+  SPX    = exp(nuevo$lSPX) >= min(datos$SPX) & exp(nuevo$lSPX) <= max(datos$SPX),
+  Tasa   = escenario$Tasa >= min(datos$Tasa) & escenario$Tasa <= max(datos$Tasa)
+)
+if (!all(dentro)) warning("El escenario sale del rango observado: extrapolación.")
+
+T7 <- do.call(rbind, lapply(activos, function(a) {
+  m  <- modelos[[a]]
+  pm <- predict(m, nuevo, interval = "confidence", level = 1 - alfa)
+  pp <- predict(m, nuevo, interval = "prediction", level = 1 - alfa)
+  data.frame(Activo = a, Ultimo_precio = ult[[a]],
+             Media_inf = exp(pm[1, "lwr"]), Media_est = exp(pm[1, "fit"]),
+             Media_sup = exp(pm[1, "upr"]),
+             Indiv_inf = exp(pp[1, "lwr"]), Indiv_sup = exp(pp[1, "upr"]))
+}))
+T7$Amplitud_media <- T7$Media_sup - T7$Media_inf
+T7$Amplitud_indiv <- T7$Indiv_sup - T7$Indiv_inf
+kable(T7, digits = 1, caption = "T7. Escenario de problematica(Los precios en su unidad original)")
+```
+
+# Parte 8. Diagnosticos del modelo
+
+Mares- Revise multicolinealidad (VIF), autocorrelación (Durbin-Watson), heterocedasticidad(Breush-Pagan) y la normalidad de los residuos (Shapiro-Wilk).
+
+```{r}
+#| label: paso8
+T5 <- do.call(rbind, lapply(activos, function(a) {
+  m  <- modelos[[a]]
+  v  <- vif(m); dw <- dwtest(m); bp <- bptest(m); sw <- shapiro.test(residuals(m))
+  data.frame(Activo = a,
+             VIF_USDMXN = unname(v["lUSDMXN"]), VIF_SPX = unname(v["lSPX"]),
+             VIF_Tasa = unname(v["Tasa"]),
+             DW = unname(dw$statistic), p_DW = dw$p.value,
+             BP = unname(bp$statistic), p_BP = bp$p.value,
+             SW = unname(sw$statistic), p_SW = sw$p.value)
+}))
+kable(T5, digits = 3, caption = "T5. Diagnósticos")
+
+graf_residuos <- function() {
+  par(mfrow = c(2, 3), mar = c(4, 4, 3, 1))
+  for (a in activos) {
+    m <- modelos[[a]]
+    plot(fitted(m), resid(m), pch = 19, main = paste(a, "- residuos vs ajustados"),
+         xlab = "Valores ajustados", ylab = "Residuos")
+    abline(h = 0, lty = 2)
+  }
+  for (a in activos) {
+    qqnorm(resid(modelos[[a]]), pch = 19, main = paste(a, "- Q-Q de residuos"))
+    qqline(resid(modelos[[a]]))
+  }
+}
+png("output/F3_residuos.png", width = 2400, height = 1500, res = 300)
+graf_residuos()
+dev.off()
+graf_residuos()
+```
+
+## A) Multicolinealidad (VIF)
+
+El VIF nos ayuda a identificar si nuestras variables independientes están demasiado relacionadas entre sí.
+
+¿Cómo interpretamos el VIF?
+
+| Resultado VIF | Interpretación               |
+|---------------|------------------------------|
+| Cerca de 1    | Muy poca multicolinealidad.  |
+| Menor a 5     | Generalmente aceptable.      |
+| Entre 5 y 10  | Puede existir un problema.   |
+| Mayor a 10    | Posible problema importante. |
+
+En la tabla tenemos:
+
+| Variable | VIF   |
+|----------|-------|
+| IUSDMXN  | 2.182 |
+| ISPX     | 4.736 |
+| Tasa     | 3.764 |
+
+Resultado aceptable: Nuestros resultados no muestran un problema grave de multicolinealidad, porque los tres valores están por debajo de 5.
+
+## B) Autocorrelación (Durbin-Watson)
+
+¿Qué significa?
+
+Esatmos estudiando el precio de una acción durante varios meses.
+
+Si el error que cometimos al estimar el precio de enero está relacionado con el error de febrero, podemos tener un problema de autocorrelación. Es decir, los errores de un mes pueden estar relacionados con los errores de meses anteriores.
+
+¿Cómo interpretamos Durbin-Watson?
+
+- Cerca de 2: no hay evidencia importante de autocorrelación.
+
+- Cerca de 0: posible autocorrelación positiva.
+
+- Cerca de 4: posible autocorrelación negativa.
+
+Pero también debemos revisar el valor p para tomar una decisión estadística.
+
+Revisamos:
+
+| Empresa | DW    | Valor p | Interpretación                   |
+|---------|-------|---------|----------------------------------|
+| OMAB    | 1.262 | 0.005   | Hay autocorrelación              |
+| LABB    | 1.910 | 0.191   | Sin evidencia de autocorrelación |
+| NVDA    | 1.360 | 0.010   | Hay autocorrelación              |
+
+¿Qué descubrimos?
+
+- OMAB tiene evidencia de autocorrelación positiva.
+
+- LABB no presenta evidencia estadística suficiente de autocorrelación.
+
+- NVIDIA presenta evidencia de autocorrelación positiva.
+
+Esto significa que los errores de OMAB y NVIDIA parecen estar relacionados entre distintos periodos.
+
+## C) Heterocedasticidad (Breusch-Pagan)
+
+Calculando cuánto se equivocó nuestro modelo al estimar el precio de una acción.
+
+En algunos meses se equivoca poquito y en otros se equivoca muchísimo.
+
+En palabras sencillas: queremos saber si nuestros errores mantienen una variabilidad relativamente constante.
+
+¿Cómo interpretamos el valor p?
+
+- Si p es menor a 0.05: hay evidencia de heterocedasticidad.
+
+- Si p es mayor a 0.05: no hay evidencia suficiente de heterocedasticidad.
+
+Los tres modelos presentan resultados favorables en esta prueba. No encontramos evidencia estadística de que la variabilidad de los errores cambie.
+
+## D) Normalidad de los residuos (Shapiro-Wilk)
+
+La prueba Shapiro-Wilk nos ayuda a comprobar si esos errores siguen aproximadamente una distribución normal, es decir, una forma de campana.
+
+¿Cómo interpretamos el valor p?
+
+- Si p es menor a 0.05: hay evidencia de que los residuos no siguen una distribución normal.
+
+- Si p es mayor a 0.05: no tenemos evidencia suficiente para decir que no son normales.
+
+Los tres modelos cumplen favorablemente esta prueba: no encontramos evidencia estadística suficiente para rechazar la normalidad de sus residuos.
+
+# Parte 9. Robustez con variaciones mensuales.
+
+- Objetivo particular 4
+
+Mares- Aqui repetire los modelo pero con las variaciones que existen mensualmente. Veremos si una asociación proviene solo de tendencias comunes y aqui es donde la desaparecemos
+
+```{r}
+#| label: paso9
+dd <- data.frame(
+  Fecha   = d$Fecha[-1],
+  dOMAB   = diff(d$lOMAB), dLABB = diff(d$lLABB), dNVDA = diff(d$lNVDA),
+  dUSDMXN = diff(d$lUSDMXN), dSPX = diff(d$lSPX), dTasa = diff(d$Tasa)
+)
+modelos_dif <- lapply(activos, function(a)
+  lm(as.formula(paste0("d", a, " ~ dUSDMXN + dSPX + dTasa")), data = dd))
+names(modelos_dif) <- activos
+
+T6  <- do.call(rbind, lapply(activos, function(a) tabla_coef(modelos_dif[[a]], a)))
+T6a <- tabla_ajuste(modelos_dif)
+
+equiv <- c(lUSDMXN = "dUSDMXN", lSPX = "dSPX", Tasa = "dTasa")
+T6b <- do.call(rbind, lapply(activos, function(a) {
+  sn  <- summary(modelos[[a]])$coefficients
+  sd_ <- summary(modelos_dif[[a]])$coefficients
+  do.call(rbind, lapply(names(equiv), function(v) {
+    cn <- unname(sn[v, 1]);  pn <- unname(sn[v, 4])
+    cd <- unname(sd_[equiv[[v]], 1]); pd <- unname(sd_[equiv[[v]], 4])
+    data.frame(Activo = a, Factor = v, Coef_niveles = cn, p_niveles = pn,
+               Coef_dif = cd, p_dif = pd,
+               Se_sostiene = (pn < alfa) & (pd < alfa) & (sign(cn) == sign(cd)))
+  }))
+}))
+kable(T6,  digits = 4, caption = "T6. Modelos en variaciones mensuales")
+kable(T6a, digits = 4, caption = "T6a. Ajuste (variaciones)")
+kable(T6b, digits = 4, caption = "T6b. ¿Se sostiene el resultado de niveles?")
+```
+
+# ¿Qué descubrimos en cada acción?
+
+1.  OMAB – Grupo Aeroportuario del Centro Norte
+
+Sin resultados significativos al 5%
+
+- dUSDMXN: coeficiente de -0.5399 y valor p de 0.2924.
+
+- dSPX: coeficiente de -0.5910 y valor p de 0.0966.
+
+- dTasa: coeficiente de -0.0023 y valor p de 0.9554.
+
+¿Qué significa?
+
+Ninguna variable alcanza significancia estadística al 5%. Sin embargo, el S&P 500 presenta una relación negativa estimada y una significancia débil al 10%, pero no es suficiente para considerarla significativa al 5%.
+
+2.  LABB – Genomma Lab
+
+Sin resultados significativos
+
+- dUSDMXN: coeficiente de +1.1585 y valor p de 0.1776.
+
+- dSPX: coeficiente de -0.0858 y valor p de 0.8800.
+
+- dTasa: coeficiente de +0.0538 y valor p de 0.4392.
+
+¿Qué significa?
+
+Ninguno de los tres factores tiene una relación estadísticamente significativa con las variaciones mensuales de Genomma Lab.
+
+Aunque el dólar y la tasa tienen coeficientes positivos, no podemos asegurar que realmente exista esa relación.
+
+3.  NVDA – NVIDIA
+
+Un resultado significativo
+
+- dUSDMXN: coeficiente de +0.1700 y valor p de 0.8062.
+
+- dSPX: coeficiente de +1.6969 y valor p de 0.0017.
+
+- dTasa: coeficiente de +0.0764 y valor p de 0.1900.
+
+¿Qué significa?
+
+Aquí encontramos algo interesante: el S&P 500 tiene una relación positiva y estadísticamente significativa con las variaciones mensuales de NVIDIA.
+
+Esto quiere decir que cuando aumenta el S&P 500, NVIDIA tiende a presentar también un aumento en sus variaciones mensuales, manteniendo constantes las demás variables.
+
+La conclusión principal es que, al estudiar las variaciones mensuales, encontramos menos relaciones estadísticamente significativas que al estudiar los niveles de las variables.
+
+Solamente encontramos una relación significativa al 5%:
+
+# NVDA + dSPX
+
+Única relación significativa al 5%
+
+| Indicador   | Resultado |
+|-------------|-----------|
+| Coeficiente | +1.6969   |
+| Valor p     | 0.0017    |
+| IC inferior | 0.7274    |
+| IC superior | 2.6664    |
+
+Esto indica que NVIDIA presenta una relación positiva con las variaciones mensuales del S&P 500.
+
+Se añadieron tres temas mas al proyecto trabajado anteriormente
+
+```{r}
+#| label: setup
+#| include: false
+paquetes <- c("readxl", "car", "lmtest", "ggplot2", "knitr")
+faltan <- paquetes[!paquetes %in% rownames(installed.packages())]
+if (length(faltan) > 0) install.packages(faltan)
+invisible(lapply(paquetes, library, character.only = TRUE))
+
+archivo <- "DATA_clean.xlsx"
+alfa    <- 0.05
+activos <- c("OMAB", "LABB", "NVDA")
+dir.create("output", showWarnings = FALSE)
+```
+
+# Datos y modelos base
+
+Se retoman los datos y los tres modelos log-log del trabajo principal (24 observaciones mensuales, junio de 2024 a mayo de 2026):
+
+$$\ln(P_{i,t}) = \beta_0 + \beta_1 \ln(USDMXN_t) + \beta_2 \ln(SPX_t) + \beta_3 Tasa1A_t + u_t$$
+
+```{r}
+#| label: datos
+raw <- as.data.frame(read_excel(archivo, range = "A2:K25", col_names = FALSE))
+names(raw) <- c("Fecha", "OMAB", "LABB", "Tasa", "TUM26", "EURMXN",
+                "USDMXN", "SOLANA", "SPX", "INMX", "NVDA")
+
+if (inherits(raw$Fecha, c("POSIXct", "Date"))) {
+  raw$Fecha <- as.Date(raw$Fecha)
+} else {
+  raw$Fecha <- as.Date(as.character(raw$Fecha), format = "%d.%m.%Y")
+}
+raw[, -1] <- lapply(raw[, -1], as.numeric)
+
+datos <- raw[order(raw$Fecha), c("Fecha", "OMAB", "LABB", "NVDA",
+                                 "USDMXN", "SPX", "Tasa")]
+rownames(datos) <- NULL
+stopifnot(nrow(datos) == 24, !anyNA(datos))
+
+d <- data.frame(
+  Fecha = datos$Fecha,
+  lOMAB = log(datos$OMAB),
+  lLABB = log(datos$LABB),
+  lNVDA = log(datos$NVDA),
+  lUSDMXN = log(datos$USDMXN),
+  lSPX = log(datos$SPX),
+  Tasa = datos$Tasa
+)
+
+formula_niv <- function(a) as.formula(paste0("l", a, " ~ lUSDMXN + lSPX + Tasa"))
+modelos <- lapply(activos, function(a) lm(formula_niv(a), data = d))
+names(modelos) <- activos
+```
+
+# Heterocedasticidad
+
+Un supuesto del modelo clásico de MCO es la **homocedasticidad**: la varianza del error es constante, $Var(u_t) = \sigma^2$. Cuando la varianza cambia con alguna variable (**heterocedasticidad**), los estimadores siguen siendo insesgados, pero los errores estándar dejan de ser confiables y las pruebas $t$ y $F$ pierden validez. En todas las pruebas de esta sección la hipótesis nula es:
+
+$$H_0: \text{homocedasticidad}$$
+
+## Breusch-Pagan-Godfrey y Koenker-Bassett
+
+La prueba BPG regresa el residuo al cuadrado sobre las regresoras y contrasta que todos los coeficientes sean cero. Su versión original supone errores normales. La versión de Koenker-Bassett usa el estadístico $n R^2$ de la regresión auxiliar y es robusta a la falta de normalidad. Ambas se distribuyen $\chi^2$ con 3 grados de libertad, uno por regresora.
+
+```{r}
+#| label: bpg-koenker
+het <- do.call(rbind, lapply(activos, function(a) {
+  m   <- modelos[[a]]
+  bpg <- bptest(m, studentize = FALSE)
+  kb  <- bptest(m, studentize = TRUE)
+  data.frame(Activo   = a,
+             gl       = unname(bpg$parameter),
+             BPG_chi2 = unname(bpg$statistic), BPG_p = bpg$p.value,
+             KB_chi2  = unname(kb$statistic),  KB_p  = kb$p.value)
+}))
+het$Decision <- ifelse(pmin(het$BPG_p, het$KB_p) < alfa,
+                       "Se rechaza H0: heterocedasticidad",
+                       "No se rechaza H0: homocedasticidad")
+write.csv(het, "output/T_BPG_Koenker.csv", row.names = FALSE)
+kable(het, digits = 3,
+      caption = "T. BPG y Koenker-Bassett (H0: homocedasticidad)")
+```
+
+## Prueba de Glejser
+
+Glejser regresa el valor absoluto del residuo sobre una transformación de cada regresora:
+
+$$|\hat{u}_t| = \delta_0 + \delta_1 \, h(X_t) + v_t, \qquad h(X) \in \{X,\ \sqrt{X},\ 1/X,\ 1/\sqrt{X}\}$$
+
+Si $\delta_1$ es significativo, la dispersión del error depende de esa regresora. Se prueban las cuatro formas funcionales con cada una de las tres regresoras, es decir, 12 regresiones por acción.
+
+```{r}
+#| label: glejser
+formas <- list("X"         = function(x) x,
+               "sqrt(X)"   = function(x) sqrt(x),
+               "1/X"       = function(x) 1 / x,
+               "1/sqrt(X)" = function(x) 1 / sqrt(x))
+regs <- c("lUSDMXN", "lSPX", "Tasa")
+
+glejser <- do.call(rbind, lapply(activos, function(a) {
+  e <- abs(resid(modelos[[a]]))
+  do.call(rbind, lapply(regs, function(r) {
+    do.call(rbind, lapply(names(formas), function(f) {
+      x <- formas[[f]](d[[r]])
+      s <- summary(lm(e ~ x))$coefficients
+      data.frame(Activo = a, Regresora = r, Forma = f,
+                 Coef = s["x", 1], t = s["x", 3], p = s["x", 4])
+    }))
+  }))
+}))
+glejser$Signif <- ifelse(glejser$p < alfa, "*", "")
+write.csv(glejser, "output/T_Glejser.csv", row.names = FALSE)
+kable(glejser, digits = 3, row.names = FALSE,
+      caption = "T. Prueba de Glejser (* = significativa al 5%)")
+```
+
+```{r}
+#| label: glejser-resumen
+resumen_glejser <- aggregate(p < alfa ~ Activo, data = glejser, FUN = sum)
+names(resumen_glejser)[2] <- "Rechazos_de_12"
+kable(resumen_glejser, caption = "T. Glejser: regresiones que rechazan H0, por acción")
+```
+
+## Lectura de los resultados
+
+```{r}
+#| label: lectura-het
+#| results: asis
+for (i in seq_len(nrow(het))) {
+  a  <- het$Activo[i]
+  rg <- resumen_glejser$Rechazos_de_12[resumen_glejser$Activo == a]
+  cat(sprintf(
+    "- **%s.** BPG: p = %.3f; Koenker-Bassett: p = %.3f. %s. Glejser rechaza H0 en %d de 12 regresiones.\n",
+    a, het$BPG_p[i], het$KB_p[i], het$Decision[i], rg))
+}
+cat("\n")
+```
+
+Con solo 24 observaciones estas pruebas tienen poca potencia, por lo que un resultado no significativo no demuestra que la varianza sea constante. Si Glejser rechaza en algunas de las 12 combinaciones, nos conviene confirmar con errores estándar robustos antes de concluir que la inferencia está comprometida. Con 12 regresiones por acción, algunos rechazos aislados pueden aparecer solo por azar.
+
+# Cambio estructural
+
+Un **cambio estructural** ocurre cuando los parámetros del modelo no son los mismos en todo el periodo. En este trabajo hay una razón para sospecharlo: entre 2024 y 2026 el tipo de cambio alcanzó su máximo (20.68 en enero de 2025) y la tasa a un año bajó de 11.26% a 7.01%. Además, Durbin-Watson detectó autocorrelación en OMAB y NVDA, y un quiebre no modelado puede producirla.
+
+## Prueba de Chow
+
+Se divide la muestra en dos periodos, antes y desde el corte, y se compara el modelo con parámetros únicos contra el modelo con parámetros separados:
+
+$$F = \frac{\left[RSS_R - (RSS_1 + RSS_2)\right]/k}{(RSS_1 + RSS_2)/(n - 2k)} \sim F_{k,\; n-2k}$$
+
+donde $k = 4$ es el número de parámetros, $RSS_R$ la suma de cuadrados residual del modelo completo y $RSS_1$, $RSS_2$ las de cada periodo. $H_0$: los coeficientes son iguales en los dos periodos (no hay quiebre).
+
+El corte se fija en **enero de 2025**, el mes en que el USD/MXN llega a su máximo.
+
+```{r}
+#| label: chow
+d$t <- seq_len(nrow(d))   # d está ordenado por fecha
+corte <- which(d$Fecha >= as.Date("2025-01-01"))[1]
+stopifnot(!is.na(corte))
+
+chow <- function(a, corte) {
+  f    <- formula_niv(a)
+  m_r  <- modelos[[a]]
+  m1   <- lm(f, data = d[seq_len(corte - 1), ])
+  m2   <- lm(f, data = d[corte:nrow(d), ])
+  k    <- length(coef(m_r)); n <- nrow(d)
+  rss_r  <- sum(resid(m_r)^2)
+  rss_nr <- sum(resid(m1)^2) + sum(resid(m2)^2)
+  Fc <- ((rss_r - rss_nr) / k) / (rss_nr / (n - 2 * k))
+  data.frame(Activo = a, F = Fc, gl1 = k, gl2 = n - 2 * k,
+             p = pf(Fc, k, n - 2 * k, lower.tail = FALSE))
+}
+T_chow <- do.call(rbind, lapply(activos, chow, corte = corte))
+T_chow$Decision <- ifelse(T_chow$p < alfa,
+                          "Se rechaza H0: hay cambio estructural",
+                          "No se rechaza H0: sin cambio estructural")
+write.csv(T_chow, "output/T_Chow.csv", row.names = FALSE)
+kable(T_chow, digits = 3,
+      caption = "T. Prueba de Chow (corte en enero de 2025)")
+```
+
+Tamaño de los periodos: `r corte - 1` observaciones antes del corte y `r nrow(d) - corte + 1` desde el corte, para `r length(coef(modelos$OMAB))` parámetros por modelo. El primer periodo es corto, por lo que la prueba tiene baja potencia y debe leerse con cautela.
+
+## ¿Dónde ocurre el cambio? Intercepto, pendiente o ambos
+
+Con una variable dummy $D_t = 1$ desde el corte, se estima el modelo ampliado:
+
+$$\ln P_t = \beta_0 + \beta_1 \ln USDMXN_t + \beta_2 \ln SPX_t + \beta_3 Tasa_t + \alpha_0 D_t + \alpha_1 D_t \ln USDMXN_t + \alpha_2 D_t \ln SPX_t + \alpha_3 D_t Tasa_t + u_t$$
+
+- Si $\alpha_0 \neq 0$, cambia el **intercepto**.
+- Si algún $\alpha_1, \alpha_2, \alpha_3 \neq 0$ (prueba conjunta $F$), cambia alguna **pendiente**.
+- Si ambos son significativos, el cambio es en **ambos**.
+
+```{r}
+#| label: tipo-cambio
+d$D <- as.numeric(d$t >= corte)
+
+tipo_cambio <- function(a) {
+  f <- as.formula(paste0("l", a, " ~ (lUSDMXN + lSPX + Tasa) * D"))
+  m <- lm(f, data = d)
+  s <- summary(m)$coefficients
+  lh <- linearHypothesis(m, c("lUSDMXN:D = 0", "lSPX:D = 0", "Tasa:D = 0"))
+  p_int <- s["D", 4]
+  p_pen <- lh$`Pr(>F)`[2]
+  tipo <- if (p_int < alfa & p_pen < alfa) "Ambos"
+          else if (p_int < alfa)           "Intercepto"
+          else if (p_pen < alfa)           "Pendiente"
+          else                             "Sin cambio"
+  data.frame(Activo = a,
+             p_intercepto = p_int,
+             p_pendientes_conj = p_pen,
+             p_D_USDMXN = s["lUSDMXN:D", 4],
+             p_D_SPX    = s["lSPX:D", 4],
+             p_D_Tasa   = s["Tasa:D", 4],
+             Tipo_de_cambio = tipo)
+}
+T_tipo <- do.call(rbind, lapply(activos, tipo_cambio))
+write.csv(T_tipo, "output/T_tipo_cambio_estructural.csv", row.names = FALSE)
+kable(T_tipo, digits = 3,
+      caption = "T. Tipo de cambio estructural (dummies de intercepto y pendiente)")
+```
+
+```{r}
+#| label: lectura-chow
+#| results: asis
+for (i in seq_len(nrow(T_chow))) {
+  cat(sprintf("- **%s.** Chow: F = %.2f, p = %.3f (%s). Tipo de cambio según las dummies: **%s**.\n",
+              T_chow$Activo[i], T_chow$F[i], T_chow$p[i],
+              tolower(T_chow$Decision[i]), T_tipo$Tipo_de_cambio[i]))
+}
+cat("\n")
+```
+
+## Robustez: Chow con distintas fechas de corte
+
+Para que la conclusión no dependa de una sola fecha elegida a mano, se repite la prueba moviendo el corte (al menos 5 observaciones por periodo). La línea punteada es el nivel de significancia de 5%.
+
+```{r}
+#| label: chow-robustez
+#| fig-width: 8
+#| fig-height: 4.5
+cortes <- 6:(nrow(d) - 4)
+rob <- do.call(rbind, lapply(activos, function(a) {
+  do.call(rbind, lapply(cortes, function(cc) {
+    r <- chow(a, cc)
+    data.frame(Activo = a, Fecha_corte = d$Fecha[cc], p = r$p)
+  }))
+}))
+F_chow <- ggplot(rob, aes(Fecha_corte, p, color = Activo)) +
+  geom_line(linewidth = 0.8) + geom_point(size = 1.5) +
+  geom_hline(yintercept = alfa, linetype = "dashed") +
+  labs(title = "Prueba de Chow según la fecha de corte",
+       x = "Fecha de corte", y = "Valor p") +
+  theme_minimal()
+ggsave("output/F_chow_robustez.png", F_chow, width = 8, height = 4.5, dpi = 300)
+F_chow
+```
+
+# ANOVA, PCA y agrupamiento
+
+Esta parte amplía el proyecto con **los mismos datos**: 24 cierres mensuales de OMAB, LABB, NVDA, USDMXN, SPX y Tasa, con las mismas transformaciones del modelo (logaritmo natural para precios, tipo de cambio y S&P 500; la Tasa se queda en puntos porcentuales). Se usan los objetos `d`, `datos`, `alfa` y `activos` que ya se construyeron arriba.
+
+## Preparación: variables y fases del periodo
+
+El ANOVA necesita un **factor** que forme grupos. Como la base es una serie mensual y no trae grupos, se divide el periodo en **tres fases de 8 meses** cada una (inicio, medio y final de la muestra). La pregunta es si el nivel promedio de cada variable cambió entre fases.
+
+```{r}
+#| label: ext-preparacion
+vars6 <- c("OMAB", "LABB", "NVDA", "USDMXN", "SPX", "Tasa")
+X <- data.frame(OMAB = d$lOMAB, LABB = d$lLABB, NVDA = d$lNVDA,
+                USDMXN = d$lUSDMXN, SPX = d$lSPX, Tasa = d$Tasa)
+n <- nrow(X)
+Fase <- factor(ceiling(3 * seq_len(n) / n), labels = c("Fase1", "Fase2", "Fase3"))
+
+T_fases <- data.frame(
+  Fase  = levels(Fase),
+  Desde = sapply(levels(Fase), function(f) format(min(d$Fecha[Fase == f]), "%Y-%m")),
+  Hasta = sapply(levels(Fase), function(f) format(max(d$Fecha[Fase == f]), "%Y-%m")),
+  n     = as.numeric(table(Fase)),
+  row.names = NULL
+)
+kable(T_fases, caption = "Fases del periodo (factor del ANOVA)")
+```
+
+# Análisis de varianza (ANOVA)
+
+Para cada variable se contrasta si la media es igual en las tres fases:
+
+$$H_0: \mu_{F1} = \mu_{F2} = \mu_{F3} \qquad H_1: \text{al menos una media es distinta}$$
+
+$$F = \frac{CM_{entre}}{CM_{dentro}} = \frac{SC_{entre}/(k-1)}{SC_{dentro}/(n-k)} \sim F_{k-1,\; n-k}, \qquad \eta^2 = \frac{SC_{entre}}{SC_{total}}$$
+
+donde $k = 3$ fases. $\eta^2$ es la proporción de la variación total que explica la fase.
+
+## Tabla ANOVA
+
+```{r}
+#| label: ext-anova
+dat_anova <- lapply(vars6, function(v) data.frame(y = X[[v]], Fase = Fase))
+names(dat_anova) <- vars6
+aovs <- lapply(dat_anova, function(dt) aov(y ~ Fase, data = dt))
+
+T_anova <- do.call(rbind, lapply(vars6, function(v) {
+  s <- summary(aovs[[v]])[[1]]
+  data.frame(Variable  = v,
+             SC_entre  = s[1, "Sum Sq"],  SC_dentro = s[2, "Sum Sq"],
+             gl1       = s[1, "Df"],      gl2       = s[2, "Df"],
+             CM_entre  = s[1, "Mean Sq"], CM_dentro = s[2, "Mean Sq"],
+             F         = s[1, "F value"], p         = s[1, "Pr(>F)"],
+             eta2      = s[1, "Sum Sq"] / sum(s[, "Sum Sq"]))
+}))
+T_anova$Decision <- ifelse(T_anova$p < alfa, "Se rechaza H0", "No se rechaza H0")
+write.csv(T_anova, "output/T_ANOVA.csv", row.names = FALSE)
+kable(T_anova, digits = 4, caption = "T. Tabla ANOVA de un factor (Fase)")
+```
+
+```{r}
+#| label: ext-lectura-anova
+#| results: asis
+for (i in seq_len(nrow(T_anova))) {
+  cat(sprintf("- **%s.** F(%d, %d) = %.2f, p = %.4f, η² = %.2f. %s: %s.\n",
+              T_anova$Variable[i], T_anova$gl1[i], T_anova$gl2[i],
+              T_anova$F[i], T_anova$p[i], T_anova$eta2[i], T_anova$Decision[i],
+              ifelse(T_anova$p[i] < alfa,
+                     "la media cambia entre al menos dos fases",
+                     "no hay evidencia de que la media cambie entre fases")))
+}
+cat("\n")
+```
+
+### ¿Qué representa y qué nos dice?
+
+El ANOVA compara el promedio de una variable en las tres fases. Es como preguntar: "¿el promedio del principio, del medio y del final del periodo es el mismo?".
+
+- **Valor p menor a 0.05:** al menos una fase tiene un promedio distinto (hay cambio real).
+- **Valor p mayor a 0.05:** no hay evidencia de que las fases sean diferentes.
+- **η² (eta cuadrada):** qué porcentaje del movimiento de la variable se explica por la fase. Cerca de 1 es mucho; cerca de 0 es poco.
+
+**Lo que encontramos:** las seis variables tienen p menor a 0.001, así que todas cambiaron de nivel entre fases. La **Tasa** es la que más cambia (η² = 0.91: bajó de cerca de 10.4% a cerca de 7.3%) y **LABB** la que menos (η² = 0.51).
+
+**¿Es bueno o malo?** No es bueno ni malo: confirma que el periodo tuvo etapas distintas. Pero hay que tener cuidado: son series con tendencia, así que casi siempre saldrá diferencia entre fases. El ANOVA describe el cambio, no explica la causa.
+
+## Tabla de supuestos
+
+El ANOVA clásico requiere tres supuestos sobre los residuos. Se revisan con $H_0$ de cumplimiento en cada prueba:
+
+| Supuesto         | Prueba            | $H_0$                         |
+|------------------|-------------------|-------------------------------|
+| Normalidad       | Shapiro-Wilk      | Los residuos son normales     |
+| Homocedasticidad | Levene y Bartlett | Varianzas iguales entre fases |
+| Independencia    | Durbin-Watson     | No hay autocorrelación        |
+
+Se añade Kruskal-Wallis como respaldo no paramétrico si algún supuesto falla.
+
+```{r}
+#| label: ext-supuestos
+T_sup <- do.call(rbind, lapply(vars6, function(v) {
+  m  <- aovs[[v]]; dt <- dat_anova[[v]]
+  data.frame(Variable   = v,
+             p_Shapiro  = shapiro.test(residuals(m))$p.value,
+             p_Levene   = leveneTest(y ~ Fase, data = dt)$`Pr(>F)`[1],
+             p_Bartlett = bartlett.test(y ~ Fase, data = dt)$p.value,
+             p_DW       = dwtest(y ~ Fase, data = dt)$p.value,
+             p_Kruskal  = kruskal.test(y ~ Fase, data = dt)$p.value)
+}))
+T_sup$Normalidad       <- ifelse(T_sup$p_Shapiro > alfa, "Cumple", "No cumple")
+T_sup$Homocedasticidad <- ifelse(pmin(T_sup$p_Levene, T_sup$p_Bartlett) > alfa,
+                                 "Cumple", "No cumple")
+T_sup$Independencia    <- ifelse(T_sup$p_DW > alfa, "Cumple", "No cumple")
+write.csv(T_sup, "output/T_supuestos_ANOVA.csv", row.names = FALSE)
+kable(T_sup, digits = 4, caption = "T. Supuestos del ANOVA (p-valores y decisión)")
+```
+
+```{r}
+#| label: ext-lectura-supuestos
+#| results: asis
+for (i in seq_len(nrow(T_sup))) {
+  fallan <- c(if (T_sup$Normalidad[i] == "No cumple") "normalidad",
+              if (T_sup$Homocedasticidad[i] == "No cumple") "homocedasticidad",
+              if (T_sup$Independencia[i] == "No cumple") "independencia")
+  cat(sprintf("- **%s.** %s Kruskal-Wallis: p = %.4f.\n",
+              T_sup$Variable[i],
+              if (length(fallan) == 0) "Cumple los tres supuestos."
+              else paste0("No cumple: ", paste(fallan, collapse = ", "), "."),
+              T_sup$p_Kruskal[i]))
+}
+cat("\n")
+```
+
+### ¿Qué representa y qué nos dice?
+
+Antes de usar el ANOVA hay que revisar que "la calculadora esté bien". Cada supuesto es una revisión:
+
+| Supuesto | Qué significa en sencillo | Si p es mayor a 0.05 |
+|------------------------|------------------------|------------------------|
+| Normalidad (Shapiro) | Los errores tienen forma de campana | Cumple (bueno) |
+| Varianzas iguales (Levene, Bartlett) | Los datos de cada fase se dispersan parecido | Cumple (bueno) |
+| Independencia (Durbin-Watson) | Un mes no depende del mes anterior | Cumple (bueno) |
+
+**Lo que encontramos:**
+
+- **Normalidad:** se cumple en las seis variables. Eso es **bueno**.
+- **Varianzas iguales:** se cumple en la mayoría, pero **falla en LABB y NVDA** (Levene). Eso es **malo**, porque en esas dos el ANOVA es menos confiable.
+- **Independencia:** en datos mensuales es el supuesto que más fácil falla; revisa la columna `Independencia` de la tabla.
+- **Kruskal-Wallis (el respaldo):** da p menor a 0.002 en todas las variables, o sea, llega a la **misma conclusión** sin depender de los supuestos.
+
+**Conclusión:** aunque algunos supuestos fallen, el resultado de que las fases son distintas **se sostiene**, porque Kruskal-Wallis lo confirma.
+
+## Comparaciones múltiples de Tukey
+
+Cuando el ANOVA rechaza $H_0$ solo sabemos que alguna fase es distinta. La prueba HSD de Tukey compara **cada par de fases** controlando el error global al nivel $\alpha = 0.05$.
+
+```{r}
+#| label: ext-tukey
+tuk <- do.call(rbind, lapply(vars6, function(v) {
+  tk <- TukeyHSD(aovs[[v]], conf.level = 1 - alfa)$Fase
+  data.frame(Variable = v, Comparacion = rownames(tk), Dif = tk[, "diff"],
+             IC_inf = tk[, "lwr"], IC_sup = tk[, "upr"], p_ajustado = tk[, "p adj"],
+             row.names = NULL)
+}))
+tuk$Signif <- ifelse(tuk$p_ajustado < alfa, "*", "")
+write.csv(tuk, "output/T_Tukey.csv", row.names = FALSE)
+kable(tuk, digits = 4, caption = "T. Tukey HSD (* = diferencia significativa al 5%)")
+```
+
+```{r}
+#| label: ext-tukey-graf
+#| fig-width: 8
+#| fig-height: 5
+F_tukey <- ggplot(tuk, aes(x = Dif, y = Comparacion)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = IC_inf, xmax = IC_sup)) +
+  facet_wrap(~ Variable, scales = "free_x") +
+  labs(title = "Tukey HSD: diferencias de medias entre fases (IC 95%)",
+       x = "Diferencia de medias", y = NULL) +
+  theme_minimal()
+ggsave("output/F_tukey.png", F_tukey, width = 8, height = 5, dpi = 300)
+F_tukey
+```
+
+```{r}
+#| label: ext-lectura-tukey
+#| results: asis
+for (v in vars6) {
+  s <- tuk[tuk$Variable == v & tuk$Signif == "*", ]
+  cat(sprintf("- **%s.** %s\n", v,
+              if (nrow(s) == 0) "ninguna comparación es significativa."
+              else paste0("difieren: ",
+                          paste(sprintf("%s (dif = %.2f, p = %.4f)",
+                                        s$Comparacion, s$Dif, s$p_ajustado),
+                                collapse = "; "), ".")))
+}
+cat("\nUn intervalo que no toca la línea punteada del cero indica diferencia significativa entre ese par de fases.\n\n")
+```
+
+### ¿Qué representa y qué nos dice?
+
+El ANOVA dijo que hay diferencias, pero no entre cuáles fases. Tukey compara **pares de fases** (Fase2-Fase1, Fase3-Fase1, Fase3-Fase2):
+
+- **p ajustado menor a 0.05 (marcado con \*):** ese par de fases sí es distinto.
+- **Intervalo que no toca el cero (en la gráfica):** lo mismo, diferencia real.
+- **Dif:** cuánto cambió el promedio (en logaritmos; en la Tasa, en puntos porcentuales).
+
+**Lo que encontramos:**
+
+- **Tasa:** los tres pares son distintos. Bajó de forma constante en todo el periodo.
+- **OMAB:** la Fase 1 es distinta de las otras dos, pero la Fase 2 y la 3 se parecen (subió y luego se estabilizó).
+- **LABB, NVDA, USDMXN y SPX:** la **Fase 3 es distinta de las otras dos**. El dólar y LABB bajaron, mientras que NVDA y el S&P 500 subieron. El cambio fuerte ocurrió en la última etapa (octubre de 2025 a mayo de 2026).
+
+**¿Es bueno o malo?** Depende de la variable: para el S&P 500 y NVDA subir es favorable; para el dólar bajar significa un peso más fuerte. Lo importante es que Tukey nos dice **cuándo** ocurrió el cambio.
+
+# Análisis de componentes principales (PCA)
+
+El PCA resume las seis variables en pocos componentes no correlacionados que concentran la mayor parte de la variación. Se aplica sobre las variables **estandarizadas** (media 0, desviación 1), porque la Tasa y los logaritmos tienen escalas distintas. Es decir, el PCA se calcula sobre la matriz de correlaciones.
+
+```{r}
+#| label: ext-pca
+pca <- prcomp(X, center = TRUE, scale. = TRUE)
+eig <- pca$sdev^2
+k_kaiser <- max(2, sum(eig > 1))
+```
+
+## Tabla de eigenvalores y varianza explicada
+
+```{r}
+#| label: ext-eigen
+T_eig <- data.frame(
+  Componente    = paste0("PC", seq_along(eig)),
+  Eigenvalor    = eig,
+  Varianza_pct  = 100 * eig / sum(eig),
+  Acumulada_pct = cumsum(100 * eig / sum(eig))
+)
+write.csv(T_eig, "output/T_PCA_eigenvalores.csv", row.names = FALSE)
+kable(T_eig, digits = 3, caption = "T. Eigenvalores y varianza explicada")
+```
+
+```{r}
+#| label: ext-lectura-eigen
+#| results: asis
+cat(sprintf("- PC1 explica %.1f%% de la varianza y PC2 %.1f%%; juntas acumulan %.1f%%.\n",
+            T_eig$Varianza_pct[1], T_eig$Varianza_pct[2], T_eig$Acumulada_pct[2]))
+cat(sprintf("- Con el criterio de Kaiser (eigenvalor > 1) se retienen %d componente(s).\n",
+            sum(eig > 1)))
+cat("\nComo las series comparten tendencias, es esperable que PC1 concentre buena parte de la varianza.\n\n")
+```
+
+### ¿Qué representa y qué nos dice?
+
+El PCA intenta resumir las seis variables en pocos "ejes" (componentes) sin perder mucha información.
+
+- **Eigenvalor:** qué tanta información carga cada componente. Mayor a 1 significa que vale la pena conservarlo (criterio de Kaiser).
+- **Varianza explicada:** el porcentaje de la información total que resume cada componente.
+
+**Lo que encontramos:** PC1 explica cerca de **77%** de la información y PC2 cerca de **15%**; juntos suman cerca de **92%**. Solo PC1 supera el eigenvalor de 1 y PC2 queda cerca del límite.
+
+**¿Es bueno o malo?** Es **bueno** para resumir: casi todo cabe en un solo eje. Pero también avisa que las variables se mueven muy parecido entre sí (comparten tendencia), lo que conecta con la multicolinealidad que ya viste en el VIF.
+
+## Scree plot
+
+```{r}
+#| label: ext-scree
+#| fig-width: 7
+#| fig-height: 4
+F_scree <- ggplot(T_eig, aes(x = Componente, y = Eigenvalor, group = 1)) +
+  geom_col(fill = "grey80") +
+  geom_line(linewidth = 0.8) + geom_point(size = 2.5) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "firebrick") +
+  labs(title = "Scree plot", x = NULL,
+       y = "Eigenvalor (línea punteada = criterio de Kaiser)") +
+  theme_minimal()
+ggsave("output/F_scree.png", F_scree, width = 7, height = 4, dpi = 300)
+F_scree
+```
+
+Se busca el "codo" de la curva: los componentes antes del codo y con eigenvalor mayor a 1 son los que se conservan.
+
+### ¿Qué representa y qué nos dice?
+
+El scree plot es una gráfica de barras y línea con los eigenvalores. Se busca el **codo**, el punto donde la curva deja de caer fuerte. Los componentes antes del codo son los importantes.
+
+**Lo que encontramos:** hay un codo muy marcado después de PC1. Los demás componentes aportan muy poco. Eso significa que los datos se describen bien con **un solo eje principal**.
+
+## Tabla de cargas
+
+Las cargas se calculan como la **correlación entre cada variable y cada componente** (vector propio por la raíz del eigenvalor). La comunalidad indica qué parte de la varianza de cada variable queda representada por PC1 y PC2. El signo de un componente es arbitrario; lo importante es el contraste entre variables.
+
+```{r}
+#| label: ext-cargas
+cargas <- sweep(pca$rotation, 2, pca$sdev, "*")
+T_cargas <- data.frame(Variable = rownames(cargas), cargas[, 1:3],
+                       Comunalidad_PC1_PC2 = rowSums(cargas[, 1:2]^2),
+                       row.names = NULL)
+write.csv(T_cargas, "output/T_PCA_cargas.csv", row.names = FALSE)
+kable(T_cargas, digits = 3, caption = "T. Cargas de las variables en los tres primeros componentes")
+```
+
+```{r}
+#| label: ext-lectura-cargas
+#| results: asis
+for (j in 1:2) {
+  top <- names(sort(abs(cargas[, j]), decreasing = TRUE))[1:3]
+  cat(sprintf("- **PC%d.** Mayor carga absoluta: %s.\n", j,
+              paste(sprintf("%s (%.2f)", top, cargas[top, j]), collapse = ", ")))
+}
+cat("\n")
+```
+
+### ¿Qué representa y qué nos dice?
+
+Una carga es la correlación entre una variable y un componente. Va de -1 a 1:
+
+- **Cerca de 1 o de -1 (en valor absoluto):** la variable pesa mucho en ese componente.
+- **Cerca de 0:** casi no influye.
+- **Signos distintos:** las variables se mueven en direcciones contrarias. (El signo general de un componente es arbitrario, lo que importa es el contraste.)
+
+**Lo que encontramos:** en PC1 las seis variables pesan mucho (entre 0.76 y 0.93 en valor absoluto). NVDA, S&P 500 y OMAB quedan de un lado, y Tasa, dólar y LABB del lado contrario. Así, PC1 representa un solo movimiento común: **cuando la bolsa sube, la tasa y el dólar tienden a bajar**.
+
+PC2 pesa menos y solo distingue un poco a LABB, el dólar y OMAB frente a la Tasa.
+
+**Comunalidad:** el porcentaje de cada variable que queda bien representado en PC1 y PC2. Valores altos significan que el resumen casi no pierde información de esa variable.
+
+## Biplot
+
+Los puntos son los 24 meses (coloreados por fase) y las flechas son las variables. Flechas con la misma dirección están correlacionadas positivamente; en direcciones opuestas, negativamente.
+
+```{r}
+#| label: ext-biplot
+#| fig-width: 8
+#| fig-height: 6
+sc <- data.frame(pca$x[, 1:2], Fase = Fase, Mes = format(d$Fecha, "%Y-%m"))
+rot <- pca$rotation[, 1:2]
+mult <- 0.8 * min(max(abs(sc$PC1)) / max(abs(rot[, 1])),
+                  max(abs(sc$PC2)) / max(abs(rot[, 2])))
+fl <- data.frame(Variable = rownames(rot), PC1 = rot[, 1] * mult, PC2 = rot[, 2] * mult)
+pv <- round(T_eig$Varianza_pct[1:2], 1)
+
+F_biplot <- ggplot(sc, aes(PC1, PC2, color = Fase)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_point(size = 2.5) +
+  geom_text(aes(label = Mes), vjust = -0.9, size = 2.5, show.legend = FALSE) +
+  geom_segment(data = fl, aes(x = 0, y = 0, xend = PC1, yend = PC2),
+               inherit.aes = FALSE, color = "firebrick",
+               arrow = arrow(length = unit(0.2, "cm"))) +
+  geom_text(data = fl, aes(x = PC1, y = PC2, label = Variable),
+            inherit.aes = FALSE, color = "firebrick", fontface = "bold",
+            vjust = -0.6, size = 3.5) +
+  labs(title = "Biplot (PC1 vs PC2)",
+       x = paste0("PC1 (", pv[1], "%)"), y = paste0("PC2 (", pv[2], "%)")) +
+  theme_minimal()
+ggsave("output/F_biplot.png", F_biplot, width = 8, height = 6, dpi = 300)
+F_biplot
+```
+
+### ¿Qué representa y qué nos dice?
+
+El biplot junta dos cosas: los **puntos** son los meses y las **flechas** son las variables.
+
+- **Flechas que apuntan al mismo lado:** variables que suben y bajan juntas.
+- **Flechas en direcciones opuestas:** variables que se mueven al revés.
+- **Flecha larga:** la variable está bien representada en el gráfico.
+- **Puntos cerca de una flecha:** meses en que esa variable estuvo alta.
+
+**Lo que encontramos:** los meses de la Fase 1 quedan en un extremo y los de la Fase 3 en el otro, así que el tiempo ordena a los datos. NVDA, S&P 500 y OMAB apuntan juntos y contra la Tasa, el dólar y LABB.
+
+## Tabla de afinidad de cada rubro con el Norte
+
+En este proyecto no hay zonas geográficas, así que el "Norte" se adapta a la **fase de referencia** del periodo (cambia `fase_ref` para usar otra). La afinidad de cada rubro (variable) con esa fase se mide con:
+
+- la **media estandarizada** de la variable en cada fase (positiva = por encima del promedio de todo el periodo);
+- la **correlación** entre la variable estandarizada y un indicador de pertenencia a la fase de referencia, con su prueba de significancia.
+
+```{r}
+#| label: ext-afinidad
+fase_ref <- "Fase3"
+Z   <- as.data.frame(scale(X))
+ind <- as.numeric(Fase == fase_ref)
+mz  <- sapply(levels(Fase), function(f) colMeans(Z[Fase == f, , drop = FALSE]))
+
+T_afin <- data.frame(
+  Rubro = vars6, mz,
+  r_con_ref = sapply(vars6, function(v) cor(Z[[v]], ind)),
+  p         = sapply(vars6, function(v) cor.test(Z[[v]], ind)$p.value),
+  row.names = NULL
+)
+T_afin$Afinidad <- ifelse(T_afin$p < alfa,
+                          ifelse(T_afin$r_con_ref > 0, "Positiva", "Negativa"),
+                          "Sin afinidad clara")
+T_afin <- T_afin[order(-T_afin$r_con_ref), ]
+write.csv(T_afin, "output/T_afinidad.csv", row.names = FALSE)
+kable(T_afin, digits = 3, row.names = FALSE,
+      caption = paste0("T. Afinidad de cada rubro con la ", fase_ref,
+                       " (medias estandarizadas por fase)"))
+```
+
+```{r}
+#| label: ext-lectura-afinidad
+#| results: asis
+pos <- T_afin$Rubro[T_afin$Afinidad == "Positiva"]
+neg <- T_afin$Rubro[T_afin$Afinidad == "Negativa"]
+cat(sprintf("- Afinidad **positiva** con %s: %s.\n", fase_ref,
+            if (length(pos)) paste(pos, collapse = ", ") else "ninguna variable"))
+cat(sprintf("- Afinidad **negativa** con %s: %s.\n", fase_ref,
+            if (length(neg)) paste(neg, collapse = ", ") else "ninguna variable"))
+cat("\n")
+```
+
+### ¿Qué representa y qué nos dice?
+
+Esta tabla mide qué tan "parecida" es cada variable a la fase de referencia (Fase 3, la más reciente).
+
+- **Correlación positiva y significativa:** la variable está por encima de su promedio en esa fase.
+- **Correlación negativa y significativa:** está por debajo de su promedio.
+- **Sin afinidad clara:** no se distingue de lo normal.
+- **Medias estandarizadas por fase:** positivo = arriba del promedio de todo el periodo; negativo = abajo.
+
+**Lo que encontramos:**
+
+- **Afinidad positiva con la Fase 3:** S&P 500 (cerca de 0.83), NVDA (0.76) y OMAB (0.58).
+- **Afinidad negativa:** USDMXN (-0.76), Tasa (-0.72) y LABB (-0.71).
+
+**¿Es bueno o malo?** Tu interpretación depende del tipo de inversionista, pero el patrón es claro: en la fase reciente el mercado y las acciones de OMAB y NVDA están arriba, y la tasa, el dólar y LABB están abajo.
+
+# Agrupamiento (clusters)
+
+Ahora se agrupan los **24 meses** según qué tan parecidos son en las seis variables estandarizadas. Se usa clustering jerárquico con el método de Ward sobre la distancia euclidiana:
+
+$$d(i,j) = \sqrt{\sum_{k=1}^{6} (z_{ik} - z_{jk})^2}$$
+
+```{r}
+#| label: ext-cluster
+Dist <- dist(scale(X), method = "euclidean")
+hc   <- hclust(Dist, method = "ward.D2")
+k_cl <- 3
+cl   <- cutree(hc, k = k_cl)
+etiq <- format(d$Fecha, "%Y-%m")
+```
+
+## Matriz de distancias
+
+```{r}
+#| label: ext-matriz
+M <- as.matrix(Dist)
+dimnames(M) <- list(etiq, etiq)
+write.csv(round(M, 3), "output/T_matriz_distancias.csv")
+kable(round(M, 2), caption = "T. Matriz de distancias euclidianas entre meses (variables estandarizadas)")
+```
+
+```{r}
+#| label: ext-heatmap
+#| fig-width: 8
+#| fig-height: 7
+DL <- as.data.frame(as.table(M))
+F_dist <- ggplot(DL, aes(Var2, Var1, fill = Freq)) +
+  geom_tile() +
+  scale_fill_viridis_c(direction = -1, name = "Distancia") +
+  scale_y_discrete(limits = rev) +
+  labs(title = "Matriz de distancias entre meses", x = NULL, y = NULL) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, size = 7),
+        axis.text.y = element_text(size = 7))
+ggsave("output/F_matriz_distancias.png", F_dist, width = 8, height = 7, dpi = 300)
+F_dist
+```
+
+Colores claros indican meses parecidos (distancia pequeña) y oscuros meses muy distintos.
+
+### ¿Qué representa y qué nos dice?
+
+La matriz de distancias es una tabla de "qué tan distinto es un mes de otro". Cada celda compara dos meses usando las seis variables a la vez:
+
+- **Número chico (color claro en el mapa):** los dos meses son parecidos.
+- **Número grande (color oscuro):** los dos meses son muy diferentes.
+- **Diagonal en cero:** cada mes es idéntico a sí mismo.
+
+En el mapa de calor se ven **bloques claros** cuando hay meses seguidos que se parecen, y esquinas oscuras entre los meses del principio y del final.
+
+## Dendrograma y clusters
+
+```{r}
+#| label: ext-dendro
+graf_dendro <- function() {
+  plot(hc, labels = etiq, main = "Dendrograma (Ward, distancia euclidiana)",
+       xlab = "", sub = "", cex = 0.8)
+  rect.hclust(hc, k = k_cl, border = 2:(k_cl + 1))
+}
+png("output/F_dendrograma.png", width = 2400, height = 1500, res = 300)
+graf_dendro()
+dev.off()
+graf_dendro()
+```
+
+```{r}
+#| label: ext-cluster-tablas
+asignacion <- data.frame(Fecha = d$Fecha, Fase = Fase, Cluster = cl)
+write.csv(asignacion, "output/T_clusters_asignacion.csv", row.names = FALSE)
+
+tb <- as.data.frame.matrix(table(Cluster = cl, Fase = Fase))
+tb <- cbind(Cluster = rownames(tb), tb)
+kable(tb, row.names = FALSE, caption = "T. Meses por cluster y fase")
+
+T_cl <- aggregate(datos[, vars6], by = list(Cluster = cl), FUN = mean)
+T_cl$n <- as.numeric(table(cl))
+write.csv(T_cl, "output/T_clusters_perfil.csv", row.names = FALSE)
+kable(T_cl, digits = 2, caption = "T. Perfil de cada cluster (medias en unidades originales)")
+```
+
+```{r}
+#| label: ext-lectura-cluster
+#| results: asis
+for (g in sort(unique(cl))) {
+  f <- d$Fecha[cl == g]
+  cat(sprintf("- **Cluster %d.** %d meses, de %s a %s.\n",
+              g, length(f), format(min(f), "%Y-%m"), format(max(f), "%Y-%m")))
+}
+cat("\nSi cada cluster coincide casi por completo con una fase, la estructura de los datos es sobre todo temporal (tendencia común de las series).\n\n")
+```
+
+### ¿Qué representa y qué nos dice?
+
+El dendrograma es un "árbol genealógico" de los meses: los que se unen más abajo son más parecidos. Se corta el árbol para formar **3 grupos**.
+
+**Lo que encontramos:** salen tres grupos (la numeración puede cambiar al correrlo):
+
+- **Grupo reciente (13 meses):** fases 2 y 3, con OMAB y NVDA altos y tasa de cerca de 7.6%.
+- **Grupo de inicio (4 meses):** Fase 1, con precios bajos y tasa de cerca de 10.8%.
+- **Grupo intermedio (7 meses):** principios de 2025, con el dólar caro (cerca de 20.4) y LABB alto.
+
+**¿Es bueno o malo?** Los grupos siguen el orden del tiempo, o sea, los meses se agrupan por **etapas**. No es un error: es lo esperable cuando las series tienen tendencia. El número de grupos (3) lo fijamos nosotros para compararlo con las tres fases.
+
+## Conclusión de ANOVA, PCA y clusters
+
+1.  **ANOVA y Tukey:** las seis variables cambiaron de nivel entre fases; la Tasa bajó de forma constante y el cambio más fuerte del resto ocurrió en la última fase.
+2.  **Supuestos:** la normalidad se cumple; las varianzas fallan en LABB y NVDA, pero Kruskal-Wallis confirma el mismo resultado.
+3.  **PCA:** un solo componente resume cerca de 77% de la información, porque las variables se mueven juntas (bolsa arriba, tasa y dólar abajo).
+4.  **Clusters:** los meses se agrupan por etapas del tiempo.
+
+Todo esto es **descriptivo**: muestra cómo se movieron los datos, no demuestra que una variable cause a otra.
+
+# 
